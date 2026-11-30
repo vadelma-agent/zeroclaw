@@ -74,6 +74,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         level: AutonomyLevel::Supervised,
         workspace_only: true,
         allowed_commands: default_allowed_commands(),
+        skill_executable_grants: Default::default(),
         forbidden_paths: default_forbidden_paths(),
         require_approval_for_medium_risk: true,
         block_high_risk_commands: true,
@@ -90,6 +91,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        file_read_allowed_patterns: vec![],
     }
 }
 
@@ -98,6 +100,7 @@ fn balanced_risk() -> RiskProfileConfig {
         level: AutonomyLevel::Supervised,
         workspace_only: true,
         allowed_commands: vec!["*".to_string()],
+        skill_executable_grants: Default::default(),
         forbidden_paths: default_forbidden_paths(),
         require_approval_for_medium_risk: false,
         block_high_risk_commands: true,
@@ -116,6 +119,7 @@ fn balanced_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        file_read_allowed_patterns: vec![],
     }
 }
 
@@ -124,6 +128,7 @@ fn yolo_risk() -> RiskProfileConfig {
         level: AutonomyLevel::Full,
         workspace_only: false,
         allowed_commands: vec!["*".to_string()],
+        skill_executable_grants: Default::default(),
         forbidden_paths: vec![],
         require_approval_for_medium_risk: false,
         block_high_risk_commands: false,
@@ -142,6 +147,7 @@ fn yolo_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        file_read_allowed_patterns: vec![],
     }
 }
 

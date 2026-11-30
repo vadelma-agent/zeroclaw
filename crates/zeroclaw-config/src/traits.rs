@@ -117,6 +117,7 @@ macro_rules! impl_prop_kind {
 impl_prop_kind!(PropKind::Bool, bool);
 impl_prop_kind!(PropKind::String, String);
 impl_prop_kind!(PropKind::String, std::path::PathBuf);
+impl_prop_kind!(PropKind::Object, std::collections::BTreeMap<String, std::path::PathBuf>);
 impl_prop_kind!(PropKind::Float, f64, f32);
 impl_prop_kind!(
     PropKind::Integer,
@@ -945,8 +946,9 @@ pub struct NestedOptionEntry {
 
 /// One row emitted by the `Configurable` derive's `integration_descriptor()`
 /// method on structs annotated with `#[integration(...)]`. Used for nested
-/// toggleable configs (e.g. `BrowserConfig`, `CronConfig`) where the
-/// integration is "active" iff a named bool field on the struct is `true`.
+/// toggleable configs (e.g. `GoogleWorkspaceConfig`, `BrowserConfig`) where the
+/// integration is "active" iff a named bool field (`status_field`) or a named
+/// method (`status_method`) on the struct returns `true`.
 #[derive(Debug, Clone, Copy)]
 pub struct IntegrationDescriptor {
     pub display_name: &'static str,

@@ -2,7 +2,7 @@ mod literal_argv;
 
 use anyhow::Context as _;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroclaw_api::runtime_traits::ShellDialect;
@@ -333,6 +333,8 @@ pub struct SecurityPolicy {
     pub data_dir: Option<PathBuf>,
     pub workspace_only: bool,
     pub allowed_commands: Vec<String>,
+    /// Per-tool launcher bindings from the risk profile; not shell permissions.
+    pub skill_executable_grants: BTreeMap<String, PathBuf>,
     pub forbidden_paths: Vec<String>,
     /// Directories the agent can read AND write under. Includes
     /// `RiskProfileConfig.allowed_roots` plus any cross-agent
@@ -378,6 +380,11 @@ pub struct SecurityPolicy {
     /// Extra arguments forwarded to firejail when `sandbox_backend`
     /// resolves to `"firejail"`.
     pub firejail_args: Vec<String>,
+    /// Glob patterns that `file_read` paths must match (against the
+    /// canonicalized absolute path). Empty list disables glob filtering
+    /// (backward-compatible). Patterns are ANDed with the directory-level
+    /// `is_resolved_path_readable` check.
+    pub file_read_allowed_patterns: Vec<String>,
     /// Container image for the docker sandbox backend. `None` inherits the
     /// built-in default; carried here so status surfaces report the image the
     /// sandbox will actually run rather than assuming the default.
@@ -661,6 +668,8 @@ pub enum EscalationViolation {
     /// `child.allowed_commands` contains a shell command the parent
     /// has no allowance for.
     CommandNotInParent { command: String },
+    /// The child adds a skill launcher or changes its exact path.
+    SkillExecutableGrantNotInParent { tool: String },
     /// Parent enforces workspace_only but the child override tries to
     /// turn it off.
     WorkspaceOnlyDisabledByChild,
@@ -714,6 +723,10 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent allowed_commands entry {command:?} is not present on the parent's allowed_commands"
             ),
+            Self::SkillExecutableGrantNotInParent { tool } => write!(
+                f,
+                "subagent skill_executable_grants entry {tool:?} lacks an identical parent grant"
+            ),
             Self::WorkspaceOnlyDisabledByChild => write!(
                 f,
                 "subagent attempts to disable workspace_only but the parent enforces it"
@@ -763,6 +776,7 @@ impl Default for SecurityPolicy {
             data_dir: None,
             workspace_only: true,
             allowed_commands: default_allowed_commands(),
+            skill_executable_grants: BTreeMap::new(),
             forbidden_paths: default_forbidden_paths(),
             allowed_roots: Vec::new(),
             allowed_roots_read_only: Vec::new(),
@@ -780,6 +794,7 @@ impl Default for SecurityPolicy {
             sandbox_enabled: None,
             sandbox_backend: None,
             firejail_args: vec![],
+            file_read_allowed_patterns: Vec::new(),
             sandbox_image: None,
             tracker: PerSenderTracker::new(),
         }
@@ -3601,6 +3616,32 @@ fn strip_wrapping_quotes(token: &str) -> &str {
     token.trim_matches(|c| c == '"' || c == '\'')
 }
 
+/// One `allowed_commands` entry, parsed.
+///
+/// Entries reach the policy in whatever spelling the operator typed. Editors
+/// that render list values as JSON invite `"*"` or `'git'`, and hand-written
+/// TOML adds stray whitespace. Every consumer of the allowlist goes through
+/// [`parse_allowlist_entry`] and matches on this type instead of trimming,
+/// unquoting and comparing to `"*"` itself, so no two checks can disagree on
+/// what an entry means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowlistEntry<'a> {
+    /// `*`: any command name or path.
+    Wildcard,
+    /// A command name or path, unquoted and trimmed.
+    Command(&'a str),
+}
+
+/// Parse an `allowed_commands` entry. Surrounding whitespace and one layer of
+/// wrapping quotes are removed, in either order. Blank entries yield `None`.
+fn parse_allowlist_entry(raw: &str) -> Option<AllowlistEntry<'_>> {
+    match strip_wrapping_quotes(raw.trim()).trim() {
+        "" => None,
+        "*" => Some(AllowlistEntry::Wildcard),
+        command => Some(AllowlistEntry::Command(command)),
+    }
+}
+
 fn looks_like_path(candidate: &str) -> bool {
     candidate.starts_with('/')
         || candidate.starts_with("./")
@@ -3819,36 +3860,31 @@ fn command_names_equivalent_for_shell(left: &str, right: &str, dialect: ShellDia
 }
 
 fn command_allowlist_entries_equivalent(left: &str, right: &str) -> bool {
-    let left = strip_wrapping_quotes(left).trim();
-    let right = strip_wrapping_quotes(right).trim();
-    if left.is_empty() || right.is_empty() {
-        return false;
+    match (parse_allowlist_entry(left), parse_allowlist_entry(right)) {
+        (Some(AllowlistEntry::Wildcard), Some(AllowlistEntry::Wildcard)) => true,
+        (Some(AllowlistEntry::Command(left)), Some(AllowlistEntry::Command(right))) => {
+            // Preserve exact equality for paths. Case-folding a path would
+            // widen the policy on case-sensitive filesystems.
+            if looks_like_path(left) || looks_like_path(right) {
+                return left == right;
+            }
+            command_names_equivalent(left, right)
+        }
+        _ => false,
     }
-
-    // Preserve exact equality for paths. Case-folding a path would widen the
-    // policy on case-sensitive filesystems.
-    if looks_like_path(left) || looks_like_path(right) {
-        return left == right;
-    }
-
-    command_names_equivalent(left, right)
 }
 
 fn is_allowlist_entry_match(
-    allowed: &str,
+    entry: AllowlistEntry<'_>,
     executable: &str,
     executable_base: &str,
     dialect: ShellDialect,
 ) -> bool {
-    let allowed = strip_wrapping_quotes(allowed).trim();
-    if allowed.is_empty() {
-        return false;
-    }
-
-    // Explicit wildcard support for "allow any command name/path".
-    if allowed == "*" {
-        return true;
-    }
+    let allowed = match entry {
+        // Explicit wildcard support for "allow any command name/path".
+        AllowlistEntry::Wildcard => return true,
+        AllowlistEntry::Command(allowed) => allowed,
+    };
 
     // Path-like allowlist entries must match the executable token exactly
     // after "~" expansion.
@@ -4121,15 +4157,14 @@ fn powershell_variables_are_simple(command: &str) -> bool {
 }
 
 fn is_powershell_allowlist_entry_match(
-    allowed: &str,
+    entry: AllowlistEntry<'_>,
     executable: &str,
     executable_base: &str,
 ) -> bool {
-    if allowed.trim() == "*" {
-        return true;
-    }
-
-    let allowed = strip_wrapping_quotes(allowed).trim();
+    let allowed = match entry {
+        AllowlistEntry::Wildcard => return true,
+        AllowlistEntry::Command(allowed) => allowed,
+    };
     if looks_like_path_for_shell(allowed, ShellDialect::PowerShell) {
         // An explicit path is the trust anchor, so it must match with the host
         // filesystem's case semantics: case-insensitive on Windows, exact on
@@ -4697,6 +4732,30 @@ impl SecurityPolicy {
         Ok(risk)
     }
 
+    /// `allowed_commands`, each entry parsed by [`parse_allowlist_entry`].
+    /// Blank entries are skipped.
+    fn allowlist_entries(&self) -> impl Iterator<Item = AllowlistEntry<'_>> {
+        self.allowed_commands
+            .iter()
+            .filter_map(|raw| parse_allowlist_entry(raw))
+    }
+
+    fn allowlist_has_wildcard(&self) -> bool {
+        self.allowlist_entries()
+            .any(|entry| entry == AllowlistEntry::Wildcard)
+    }
+
+    /// The named commands and paths in `allowed_commands`, without the
+    /// wildcard. Exemptions that require an operator to have listed a command
+    /// explicitly (high-risk under `block_high_risk_commands`, explicit-path
+    /// confinement) consult only these.
+    fn explicit_allowlist_commands(&self) -> impl Iterator<Item = &str> {
+        self.allowlist_entries().filter_map(|entry| match entry {
+            AllowlistEntry::Command(command) => Some(command),
+            AllowlistEntry::Wildcard => None,
+        })
+    }
+
     fn is_command_explicitly_allowed_for_shell(&self, command: &str, shell: ShellGrammar) -> bool {
         let dialect = shell.dialect;
         match dialect {
@@ -4713,13 +4772,12 @@ impl SecurityPolicy {
                     let base = strip_powershell_executable_suffix(&base_owned);
                     !base.is_empty()
                         && !is_powershell_batch_file(&base_owned)
-                        && self.allowed_commands.iter().any(|allowed| {
-                            allowed.trim() != "*"
-                                && is_powershell_allowlist_entry_match(
-                                    allowed,
-                                    raw_executable,
-                                    base,
-                                )
+                        && self.explicit_allowlist_commands().any(|allowed| {
+                            is_powershell_allowlist_entry_match(
+                                AllowlistEntry::Command(allowed),
+                                raw_executable,
+                                base,
+                            )
                         })
                 })
             }
@@ -4751,13 +4809,14 @@ impl SecurityPolicy {
                 continue;
             }
 
-            let explicitly_listed = self.allowed_commands.iter().any(|allowed| {
-                let allowed = strip_wrapping_quotes(allowed).trim();
-                // Skip wildcard — it does not count as an explicit entry.
-                if allowed.is_empty() || allowed == "*" {
-                    return false;
-                }
-                is_allowlist_entry_match(allowed, executable, base_cmd, dialect)
+            // The wildcard does not count as an explicit entry.
+            let explicitly_listed = self.explicit_allowlist_commands().any(|allowed| {
+                is_allowlist_entry_match(
+                    AllowlistEntry::Command(allowed),
+                    executable,
+                    base_cmd,
+                    dialect,
+                )
             });
 
             if !explicitly_listed {
@@ -4808,7 +4867,7 @@ impl SecurityPolicy {
             return false;
         }
 
-        let has_wildcard = self.allowed_commands.iter().any(|c| c.trim() == "*");
+        let has_wildcard = self.allowlist_has_wildcard();
         // Preserve the existing trusted-environment escape hatch shared with
         // POSIX/cmd policy: wildcard plus disabled high-risk blocking opts out
         // of command-level syntax restrictions. In every other configuration,
@@ -4839,9 +4898,8 @@ impl SecurityPolicy {
             }
             let base = strip_powershell_executable_suffix(&base_owned);
             if !self
-                .allowed_commands
-                .iter()
-                .any(|allowed| is_powershell_allowlist_entry_match(allowed, raw_executable, base))
+                .allowlist_entries()
+                .any(|entry| is_powershell_allowlist_entry_match(entry, raw_executable, base))
             {
                 return false;
             }
@@ -4875,7 +4933,7 @@ impl SecurityPolicy {
         // restrictions (wildcard + no high-risk blocking), skip the
         // subshell/expansion guard entirely. This allows backticks,
         // $(), heredocs, etc. in trusted environments.
-        let has_wildcard = self.allowed_commands.iter().any(|c| c.trim() == "*");
+        let has_wildcard = self.allowlist_has_wildcard();
         if has_wildcard && !self.block_high_risk_commands {
             // The opt-out skips syntax restrictions, but not a heredoc whose
             // body boundary cannot be proven. The path and risk checks refuse
@@ -4957,9 +5015,8 @@ impl SecurityPolicy {
             }
 
             if !self
-                .allowed_commands
-                .iter()
-                .any(|allowed| is_allowlist_entry_match(allowed, executable, base_cmd, dialect))
+                .allowlist_entries()
+                .any(|entry| is_allowlist_entry_match(entry, executable, base_cmd, dialect))
             {
                 return false;
             }
@@ -5197,10 +5254,8 @@ impl SecurityPolicy {
         };
         let executable_has_explicit_path_allowlist = |raw: &str| {
             let executable = strip_wrapping_quotes(raw).trim();
-            self.allowed_commands.iter().any(|allowed| {
-                let allowed = strip_wrapping_quotes(allowed).trim();
-                allowed != "*"
-                    && looks_like_path_for_shell(allowed, dialect)
+            self.explicit_allowlist_commands().any(|allowed| {
+                looks_like_path_for_shell(allowed, dialect)
                     && shell_path_tokens_equal(allowed, executable, dialect)
             })
         };
@@ -5619,6 +5674,57 @@ impl SecurityPolicy {
         false
     }
 
+    /// Normalize a path for glob matching. Returns `None` for a non-UTF-8
+    /// pathname, which the caller rejects (fail closed) because the UTF-8
+    /// glob patterns cannot match it without a lossy conversion collapsing
+    /// distinct filenames. Canonical Windows paths use `\`, so on Windows the
+    /// result is rewritten to the `/` the patterns use; on Unix a backslash is
+    /// an ordinary filename character and is preserved so a pattern cannot
+    /// match a file outside its intended directory (e.g. `references\private.md`
+    /// must not satisfy `**/references/*.md`).
+    fn glob_match_path(path: &Path) -> Option<String> {
+        let s = path.to_str()?;
+        Some(if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s.to_string()
+        })
+    }
+
+    /// Second-stage glob check for `file_read`: after the directory-level
+    /// [`Self::is_resolved_path_readable`] passes, verify the canonicalized
+    /// path matches at least one pattern in `file_read_allowed_patterns`.
+    /// Returns `true` when the patterns list is empty (no restriction,
+    /// backward-compatible default).
+    ///
+    /// Match semantics: `glob::Pattern::matches_with` with
+    /// `require_literal_separator: true`, so `*` and `?` do not match path
+    /// separators. `**/references/*.md` matches files directly under
+    /// `references/` but not `references/sub/inner.md`; deeper nesting must
+    /// be spelled `**/*.md`. An invalid pattern fails closed (treated as a
+    /// non-match).
+    pub fn is_file_read_pattern_allowed(&self, resolved: &Path) -> bool {
+        if self.file_read_allowed_patterns.is_empty() {
+            return true;
+        }
+        let Some(path_str) = Self::glob_match_path(resolved) else {
+            // A non-UTF-8 pathname cannot match UTF-8 glob patterns; fail
+            // closed rather than matching through a lossy conversion.
+            return false;
+        };
+        let options = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        self.file_read_allowed_patterns
+            .iter()
+            .any(|pattern| match glob::Pattern::new(pattern) {
+                Ok(pat) => pat.matches_with(&path_str, options),
+                Err(_) => false,
+            })
+    }
+
     fn configured_approved_roots(&self, resolved: &Path, include_read_only: bool) -> Vec<PathBuf> {
         let mut approved_roots = Vec::new();
         for root in std::iter::once(&self.workspace_dir).chain(self.allowed_roots.iter()) {
@@ -6013,6 +6119,18 @@ impl SecurityPolicy {
                 });
             }
         }
+        for (tool, launcher) in &self.skill_executable_grants {
+            if parent
+                .skill_executable_grants
+                .get(tool)
+                .map(|p| p.as_os_str())
+                != Some(launcher.as_os_str())
+            {
+                return Err(EscalationViolation::SkillExecutableGrantNotInParent {
+                    tool: tool.clone(),
+                });
+            }
+        }
         if parent.workspace_only && !self.workspace_only {
             return Err(EscalationViolation::WorkspaceOnlyDisabledByChild);
         }
@@ -6103,6 +6221,7 @@ impl SecurityPolicy {
             data_dir: None,
             workspace_only: effective_workspace_only,
             allowed_commands: risk_profile.allowed_commands.clone(),
+            skill_executable_grants: risk_profile.skill_executable_grants.clone(),
             forbidden_paths: risk_profile.forbidden_paths.clone(),
             allowed_roots: risk_profile
                 .allowed_roots
@@ -6140,6 +6259,7 @@ impl SecurityPolicy {
             sandbox_backend: risk_profile.sandbox_backend.clone(),
             sandbox_image: risk_profile.sandbox_image.clone(),
             firejail_args: risk_profile.firejail_args.clone(),
+            file_read_allowed_patterns: risk_profile.file_read_allowed_patterns.clone(),
             tracker: PerSenderTracker::new(),
         }
     }
@@ -6262,13 +6382,16 @@ impl SecurityPolicy {
             let _ = writeln!(out, "**Additional allowed paths**: {}", roots.join(", "));
         }
 
-        // Allowed commands
-        if !self.allowed_commands.is_empty() {
-            let cmds: Vec<String> = self
-                .allowed_commands
-                .iter()
-                .map(|c| format!("`{c}`"))
-                .collect();
+        // Allowed commands, in their parsed form so the model is told `*`
+        // rather than whatever quoting the operator's editor saved.
+        let cmds: Vec<String> = self
+            .allowlist_entries()
+            .map(|entry| match entry {
+                AllowlistEntry::Wildcard => "`*`".to_string(),
+                AllowlistEntry::Command(command) => format!("`{command}`"),
+            })
+            .collect();
+        if !cmds.is_empty() {
             let _ = writeln!(
                 out,
                 "**Allowed shell commands**: {}. \
@@ -6511,6 +6634,10 @@ mod tests {
             level: AutonomyLevel::ReadOnly,
             workspace_only: true,
             allowed_commands: vec!["only_this".into()],
+            skill_executable_grants: BTreeMap::from([(
+                "sample__record".into(),
+                "/opt/bin/recorder".into(),
+            )]),
             forbidden_paths: vec!["/secret".into()],
             require_approval_for_medium_risk: false,
             block_high_risk_commands: false,
@@ -6526,6 +6653,7 @@ mod tests {
             sandbox_enabled: Some(true),
             sandbox_backend: Some("firejail".into()),
             firejail_args: vec!["--net=none".into()],
+            file_read_allowed_patterns: vec!["**/SKILL.md".into()],
             sandbox_image: None,
         };
 
@@ -6534,6 +6662,7 @@ mod tests {
         assert_eq!(policy.autonomy, AutonomyLevel::ReadOnly, "level → autonomy");
         assert!(policy.workspace_only, "workspace_only");
         assert_eq!(policy.allowed_commands, vec!["only_this".to_string()]);
+        assert_eq!(policy.skill_executable_grants, rp.skill_executable_grants);
         assert_eq!(policy.forbidden_paths, vec!["/secret".to_string()]);
         assert!(!policy.require_approval_for_medium_risk);
         assert!(!policy.block_high_risk_commands);
@@ -6575,6 +6704,11 @@ mod tests {
             policy.firejail_args,
             vec!["--net=none".to_string()],
             "firejail_args"
+        );
+        assert_eq!(
+            policy.file_read_allowed_patterns,
+            vec!["**/SKILL.md".to_string()],
+            "file_read_allowed_patterns must reach the policy"
         );
     }
 
@@ -6907,6 +7041,56 @@ mod tests {
     }
 
     #[test]
+    fn quoted_wildcard_entry_is_the_wildcard() {
+        // Config editors that show list values as JSON invite operators to
+        // type the entry quoted, so `"*"` / `'*'` reach the policy verbatim.
+        // The per-command matcher already treated those as the wildcard; the
+        // syntax opt-out must agree, or `$VAR`, `$(...)` and redirects are
+        // refused under an allowlist that admits every command name.
+        let syntax = [
+            "echo $HOME",
+            "echo $(date)",
+            "ls > out.txt",
+            "echo `date`",
+            "(git status)",
+        ];
+        for entry in ["*", "\"*\"", "'*'", " \"*\" "] {
+            let p = SecurityPolicy {
+                allowed_commands: vec![entry.into()],
+                block_high_risk_commands: false,
+                ..SecurityPolicy::default()
+            };
+            for cmd in syntax {
+                assert!(
+                    p.is_command_allowed(cmd),
+                    "entry {entry:?} must be the wildcard for {cmd:?}"
+                );
+                assert!(
+                    p.is_command_allowed_for_shell(cmd, ShellDialect::PowerShell),
+                    "entry {entry:?} must be the wildcard for PowerShell {cmd:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_wildcard_entry_keeps_high_risk_gate() {
+        // Normalizing the quotes must not widen anything beyond what `*`
+        // already grants: with high-risk blocking on, the opt-out stays off.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["\"*\"".into()],
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+        assert!(p.is_command_allowed("cargo build"));
+        assert!(!p.is_command_allowed("echo $(date)"));
+        assert!(
+            p.validate_command_execution("rm -rf /tmp/test", true)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn empty_command_blocked() {
         let p = default_policy();
         assert!(!p.is_command_allowed(""));
@@ -7130,21 +7314,81 @@ mod tests {
 
     #[test]
     fn validate_command_blocks_powershell_native_command_via_wildcard() {
+        // Every spelling of the wildcard must stay out of the explicit-entry
+        // exemption, or a quoted `"*"` would lift the high-risk block that a
+        // bare `*` respects.
+        for entry in ["*", "\"*\"", "'*'", " \"*\" "] {
+            let p = SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                allowed_commands: vec![entry.into()],
+                block_high_risk_commands: true,
+                ..SecurityPolicy::default()
+            };
+
+            let error = p
+                .validate_command_execution_for_shell(
+                    "Remove-Item important.txt",
+                    true,
+                    ShellDialect::PowerShell,
+                )
+                .expect_err("PowerShell-native high-risk commands must be blocked");
+            assert!(error.contains("high-risk"), "entry {entry:?}: {error}");
+
+            let error = p
+                .validate_command_execution_for_shell("rm -rf /tmp/test", true, ShellDialect::Posix)
+                .expect_err("POSIX high-risk commands must be blocked");
+            assert!(error.contains("high-risk"), "entry {entry:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn prompt_summary_lists_parsed_allowlist_entries() {
         let p = SecurityPolicy {
-            autonomy: AutonomyLevel::Full,
-            allowed_commands: vec!["*".into()],
-            block_high_risk_commands: true,
+            allowed_commands: vec!["\"*\"".into(), " 'git' ".into(), "  ".into()],
             ..SecurityPolicy::default()
         };
+        let summary = p.prompt_summary();
+        assert!(
+            summary.contains("**Allowed shell commands**: `*`, `git`."),
+            "{summary}"
+        );
+    }
 
-        let error = p
-            .validate_command_execution_for_shell(
-                "Remove-Item important.txt",
-                true,
-                ShellDialect::PowerShell,
-            )
-            .expect_err("PowerShell-native high-risk commands must be blocked");
-        assert!(error.contains("high-risk"));
+    #[test]
+    fn allowlist_entry_parses_once_for_every_spelling() {
+        // One parser: surrounding whitespace and one layer of quotes, in
+        // either order, reduce to the same entry.
+        for raw in ["*", " * ", "\"*\"", "'*'", " \"*\" ", "\" * \""] {
+            assert_eq!(
+                parse_allowlist_entry(raw),
+                Some(AllowlistEntry::Wildcard),
+                "{raw:?}"
+            );
+        }
+        for raw in ["git", " git ", "\"git\"", " 'git' "] {
+            assert_eq!(
+                parse_allowlist_entry(raw),
+                Some(AllowlistEntry::Command("git")),
+                "{raw:?}"
+            );
+        }
+        for raw in ["", "   ", "\"\"", " '' "] {
+            assert_eq!(parse_allowlist_entry(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn subagent_quoted_wildcard_matches_parent_wildcard() {
+        // Containment compares parsed entries, so spelling differences
+        // between a parent and child profile do not read as escalation.
+        for (parent, child) in [("*", "\"*\""), ("\"*\"", "*"), (" 'git' ", "git")] {
+            assert!(
+                command_allowlist_entries_equivalent(parent, child),
+                "parent {parent:?} child {child:?}"
+            );
+        }
+        assert!(!command_allowlist_entries_equivalent("*", "git"));
+        assert!(!command_allowlist_entries_equivalent("git", "*"));
     }
 
     #[test]
@@ -9330,14 +9574,16 @@ mod tests {
     #[test]
     fn powershell_allowlist_accepts_case_insensitive_exe_suffix() {
         assert!(is_powershell_allowlist_entry_match(
-            "git.EXE", "git.exe", "git"
+            AllowlistEntry::Command("git.EXE"),
+            "git.exe",
+            "git"
         ));
     }
 
     #[test]
     fn powershell_allowlist_accepts_windows_relative_path_spelling() {
         assert!(is_powershell_allowlist_entry_match(
-            r".\tools\git.exe",
+            AllowlistEntry::Command(r".\tools\git.exe"),
             "./tools/git.exe",
             "git"
         ));
@@ -9383,11 +9629,19 @@ mod tests {
         // same case rule: the differently cased executable is not exempted by
         // the trusted entry, so it is subject to path confinement.
         assert!(
-            !is_powershell_allowlist_entry_match("/tmp/Safe/tool", "/tmp/safe/tool", "tool"),
+            !is_powershell_allowlist_entry_match(
+                AllowlistEntry::Command("/tmp/Safe/tool"),
+                "/tmp/safe/tool",
+                "tool"
+            ),
             "path allowlist match must be case-sensitive on Unix"
         );
         assert!(
-            is_powershell_allowlist_entry_match("/tmp/Safe/tool", "/tmp/Safe/tool", "tool"),
+            is_powershell_allowlist_entry_match(
+                AllowlistEntry::Command("/tmp/Safe/tool"),
+                "/tmp/Safe/tool",
+                "tool"
+            ),
             "exact-case path allowlist match must still succeed"
         );
     }
@@ -13347,5 +13601,137 @@ mod tests {
         );
         assert_eq!(attached_short_option_value("-f"), None);
         assert_eq!(attached_short_option_value("--long"), None);
+    }
+
+    // ── is_file_read_pattern_allowed ────────────────────────────────
+
+    fn pattern_policy(patterns: Vec<String>) -> SecurityPolicy {
+        SecurityPolicy {
+            file_read_allowed_patterns: patterns,
+            ..SecurityPolicy::default()
+        }
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_empty_list_disables_filter() {
+        let p = pattern_policy(Vec::new());
+        // Backward-compatible default: empty list admits every path.
+        assert!(p.is_file_read_pattern_allowed(Path::new("/anywhere/foo.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_single_pattern_match() {
+        let p = pattern_policy(vec!["**/skills/**/SKILL.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new(
+            "/home/u/.zeroclaw/agents/router/workspace/skills/dailynews/SKILL.md"
+        )));
+        assert!(!p.is_file_read_pattern_allowed(Path::new(
+            "/home/u/.zeroclaw/agents/router/workspace/skills/dailynews/skill-card.md"
+        )));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_multiple_patterns_any_match_passes() {
+        let p = pattern_policy(vec![
+            "**/skills/**/SKILL.md".into(),
+            "**/skills/**/references/**/*.md".into(),
+        ]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/SKILL.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/scripts/get-daily.js")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/inner.txt")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_star_does_not_cross_separator() {
+        // `require_literal_separator` means `*.md` only matches one segment.
+        let p = pattern_policy(vec!["**/references/*.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/ceshi.md")));
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md"))
+        );
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.txt"))
+        );
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_double_star_picks_up_nesting() {
+        let p = pattern_policy(vec!["**/references/**/*.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new(
+            "/x/skills/foo/references/sub/deeper/notes.md"
+        )));
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.txt"))
+        );
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_invalid_glob_fails_closed() {
+        let p = pattern_policy(vec!["[unclosed".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/SKILL.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/anything")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_valid_pattern_compensates_for_invalid_sibling() {
+        let p = pattern_policy(vec!["[unclosed".into(), "**/SKILL.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/SKILL.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/other.md")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_posix_devices_need_explicit_allow() {
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/dev/null")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/dev/zero")));
+
+        let p_allow_null = pattern_policy(vec!["**/SKILL.md".into(), "/dev/null".into()]);
+        assert!(p_allow_null.is_file_read_pattern_allowed(Path::new("/dev/null")));
+        assert!(!p_allow_null.is_file_read_pattern_allowed(Path::new("/dev/zero")));
+
+        assert!(pattern_policy(Vec::new()).is_file_read_pattern_allowed(Path::new("/dev/null")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn is_file_read_pattern_allowed_normalizes_windows_separators() {
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        assert!(
+            p.is_file_read_pattern_allowed(Path::new(r"C:\Users\u\.zeroclaw\skills\foo\SKILL.md"))
+        );
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new(
+                r"C:\Users\u\.zeroclaw\skills\foo\notes.txt"
+            ))
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn is_file_read_pattern_allowed_preserves_unix_backslash_filename() {
+        // On Unix `references\private.md` is a single filename directly under
+        // the workspace root, not a file inside `references/`. It must not
+        // satisfy `**/references/*.md`.
+        let p = pattern_policy(vec!["**/references/*.md".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new(r"/workspace/references\private.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/workspace/references/private.md")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn is_file_read_pattern_allowed_rejects_non_utf8_paths() {
+        // A non-UTF-8 pathname cannot match UTF-8 glob patterns; fail closed
+        // instead of matching through a lossy conversion that collapses
+        // distinct filenames.
+        use std::os::unix::ffi::OsStrExt;
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        let non_utf8 = std::ffi::OsStr::from_bytes(b"/workspace/\xFF\xFE.md");
+        assert!(!p.is_file_read_pattern_allowed(Path::new(non_utf8)));
+        // With no patterns configured, filtering is disabled and the path is
+        // still admitted by the directory-level gate.
+        assert!(pattern_policy(Vec::new()).is_file_read_pattern_allowed(Path::new(non_utf8)));
     }
 }
